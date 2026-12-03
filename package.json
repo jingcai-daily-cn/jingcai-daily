@@ -1,0 +1,18 @@
+{
+  "name": "jingcai-cloud-collector",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "竞彩每日预测 - 平台无关的云端定时采集器（GitHub Actions / 任意 Node20 环境）",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "probe": "node src/index.js probe",
+    "main0800": "node src/index.js main0800",
+    "main1130": "node src/index.js main1130",
+    "supplement1300": "node src/index.js supplement1300",
+    "picks1700": "node src/index.js picks1700",
+    "supplement2000": "node src/index.js supplement2000"
+  }
+}

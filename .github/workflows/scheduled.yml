@@ -1,0 +1,69 @@
+name: 竞彩每日预测（云端无人值守）
+
+# GitHub Actions 的 cron 使用 UTC。北京时间 = UTC+8：
+#   08:00 北京 = 00:00 UTC
+#   11:30 北京 = 03:30 UTC
+#   13:00 北京 = 05:00 UTC
+#   17:00 北京 = 09:00 UTC
+#   20:00 北京 = 12:00 UTC
+on:
+  schedule:
+    - cron: '0 0 * * *'    # 08:00 北京 — 主预测
+    - cron: '30 3 * * *'   # 11:30 北京 — 主预测刷新
+    - cron: '0 5 * * *'    # 13:00 北京 — 动态新闻补充 + 赛果回查
+    - cron: '0 9 * * *'    # 17:00 北京 — 今日精选推送
+    - cron: '0 12 * * *'   # 20:00 北京 — 最终动态新闻补充 + 赛果回查
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: '手动指定运行模式'
+        required: true
+        default: 'probe'
+        type: choice
+        options:
+          - probe
+          - main0800
+          - main1130
+          - supplement1300
+          - picks1700
+          - supplement2000
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 设置 Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: 按触发时间分派模式
+        id: dispatch
+        env:
+          SCHEDULE: ${{ github.event.schedule }}
+          INPUT_MODE: ${{ github.event.inputs.mode }}
+        run: |
+          case "$SCHEDULE" in
+            '0 0 * * *')     MODE='main0800' ;;
+            '30 3 * * *')    MODE='main1130' ;;
+            '0 5 * * *')     MODE='supplement1300' ;;
+            '0 9 * * *')     MODE='picks1700' ;;
+            '0 12 * * *')    MODE='supplement2000' ;;
+            *)               MODE="${INPUT_MODE:-probe}" ;;
+          esac
+          echo "mode=$MODE" >> "$GITHUB_OUTPUT"
+          echo "将运行模式: $MODE"
+
+      - name: 运行采集器
+        env:
+          CLOUD_ENDPOINT: ${{ secrets.CLOUD_ENDPOINT }}
+          CLOUD_ACCESS_KEY: ${{ secrets.CLOUD_ACCESS_KEY }}
+          # 可选：不配则用 Tavily 官方 keyless 免费模式（已实测可用）
+          TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
+          TAVILY_MAX_PER_RUN: '8'
+          MODE: ${{ steps.dispatch.outputs.mode }}
+        run: node src/index.js "$MODE"
