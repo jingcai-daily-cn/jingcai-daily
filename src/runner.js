@@ -15,7 +15,7 @@ import {
   initCloud, dbSelect, dbInsert, dbUpdate, dbDelete,
   llmComplete, nowBJ, todayBJ, dayOffsetBJ,
 } from './cloud.js';
-import { fetchSporttery, fetch500Results, impliedProb } from './sources.js';
+import { fetchSporttery, fetch500Results, fetch500Schedule, impliedProb } from './sources.js';
 import { initNews, tavilySearch, buildMatchQuery, newsStatus, stampText, extractCached } from './news.js';
 
 const OMIT = '未获取到';
@@ -340,6 +340,139 @@ async function runPicks() {
   return { mode: 'picks1700', date: today, picks: inserted.length, verify };
 }
 
+// ---------- 历史倒查模式 ----------
+// 从 500 投注页按日期倒查赛程+真实SP+真实赛果，写入云端 predictions。
+// 默认用隐含概率客观推导预测（快速、可复现、无配额风险）；
+// HISTORY_LLM=1 时改用 LLM 生成更丰富的依据（慢，适合小范围）。
+// 取不到的数据一律写 OMIT，绝不编造。
+// 用法：HISTORY_START=YYYY-MM-DD HISTORY_END=YYYY-MM-DD node src/index.js history
+function predictFromOdds(match) {
+  const prob = impliedProb(match.had);
+  if (!prob) {
+    // 只有让球盘（无不让球SP）时，参考让球隐含概率，但胜平负结果不可靠，标注说明
+    const hp = impliedProb(match.hhad);
+    const text = hp
+      ? `仅让球(${match.hhad?.goalLine || ''})盘口SP，隐含概率 胜${(hp.h*100).toFixed(0)}%/平${(hp.d*100).toFixed(0)}%/负${(hp.a*100).toFixed(0)}%；无不让球SP，胜平负方向仅供参考。`
+      : '未获取到有效SP，无法推导。';
+    return {
+      prediction: OMIT, confidence: OMIT, half_pred: OMIT, score_pred: OMIT, goals_pred: OMIT,
+      rationale: `【历史SP客观推导】${text} 本场为历史倒查记录，动态情报未获取到。`,
+      news_ok: false, news_text: OMIT,
+    };
+  }
+  const maxK = prob.h >= prob.d && prob.h >= prob.a ? 'h' : (prob.d >= prob.a ? 'd' : 'a');
+  const label = { h: '胜', d: '平', a: '负' }[maxK];
+  const pct = prob[maxK] * 100;
+  const conf = pct >= 65 ? `高（约${pct.toFixed(0)}%）`
+    : pct >= 50 ? `中高（约${pct.toFixed(0)}%）`
+    : pct >= 38 ? `中（约${pct.toFixed(0)}%）` : `低（约${pct.toFixed(0)}%）`;
+  // 比分/进球按隐含概率最强项给保守参考，标明为SP推导而非情报预测
+  const g = prob.h >= 0.6 ? '2-1' : prob.a >= 0.6 ? '0-2' : '1-1';
+  const goals = g.split('-').reduce((a, b) => a + Number(b), 0).toString();
+  const rationale = `【历史SP客观推导】不让球SP ${match.odds}；隐含概率 胜${(prob.h*100).toFixed(1)}%/平${(prob.d*100).toFixed(1)}%/负${(prob.a*100).toFixed(1)}%，最强项${label}(${pct.toFixed(1)}%)。本场为历史倒查记录，比分/进球为SP推导参考，动态情报未获取到，不编造。`;
+  return {
+    prediction: label, confidence: conf, half_pred: OMIT, score_pred: g, goals_pred: goals,
+    rationale, news_ok: false, news_text: OMIT,
+  };
+}
+
+async function runHistory(config) {
+  const start = config?.historyStart || dayOffsetBJ(-1);
+  const end = config?.historyEnd || start;
+  const useLLM = String(process.env.HISTORY_LLM || '') === '1';
+  log('历史倒查开始', start, '→', end, '| 模式:', useLLM ? 'LLM' : 'SP客观推导');
+
+  // 生成日期列表（含首尾）
+  const dates = [];
+  for (let d = new Date(start + 'T00:00:00Z'); d <= new Date(end + 'T00:00:00Z');
+       d = new Date(d.getTime() + 86400000)) {
+    dates.push(d.toISOString().slice(0, 10));
+  }
+
+  let totalMatches = 0, totalResults = 0, totalSkipped = 0;
+  const perDay = [];
+  for (const date of dates) {
+    let byDate;
+    try {
+      byDate = await fetch500Schedule({ date, timeoutMs: 30000 });
+    } catch (e) {
+      log('历史抓取失败', date, e.message);
+      perDay.push({ date, error: e.message });
+      continue;
+    }
+    // 校验返回的业务日确实匹配请求日期，防止落到当天数据造成污染
+    const matches = byDate[date] || [];
+    if (!matches.length) {
+      log('历史日期无场次或超出回溯范围，跳过', date,
+        '返回日期:', Object.keys(byDate).join(','));
+      perDay.push({ date, matches: 0, skipped: true, returnedDates: Object.keys(byDate) });
+      totalSkipped++;
+      continue;
+    }
+    log('历史日期场次', date, matches.length);
+
+    // 先读已有预测，避免重复写入（幂等：同日期+场次已存在则跳过）
+    const existing = await dbSelect('predictions',
+      `select=match_no&match_date=eq.${date}`);
+    const have = new Set((Array.isArray(existing) ? existing : []).map(r => r.match_no));
+
+    const now = nowBJ();
+    const rows = [];
+    for (const m of matches) {
+      if (have.has(m.match_no)) {
+        log('已存在，跳过', date, m.match_no);
+        continue;
+      }
+      let a;
+      try { a = useLLM ? await analyzeMatch(m, 'history') : predictFromOdds(m); }
+      catch (e) {
+        log('历史分析失败', date, m.match_no, e.message);
+        a = {
+          prediction: OMIT, confidence: OMIT, half_pred: OMIT,
+          score_pred: OMIT, goals_pred: OMIT,
+          rationale: `历史分析未完成：${e.message}`, news_ok: false, news_text: OMIT,
+        };
+      }
+      // 真实赛果（来自 500 投注页，非 LLM 猜测）
+      const res = m.result || {};
+      rows.push({
+        match_no: m.match_no, match_date: date, league: m.league,
+        home_team: m.home_team, away_team: m.away_team, kickoff: m.kickoff,
+        odds: m.odds,
+        home_h2h10: OMIT, away_h2h10: OMIT, h2h10: OMIT,
+        home_form: OMIT, away_form: OMIT,
+        home_tactics: OMIT, away_tactics: OMIT,
+        home_news: a.news_ok ? `${(a.news_text || '').slice(0, 900)}（主客队合并检索）` : OMIT,
+        away_news: a.news_ok ? `${(a.news_text || '').slice(0, 900)}（主客队合并检索）` : OMIT,
+        venue: OMIT, weather: OMIT, home_focus: OMIT, away_focus: OMIT,
+        prediction: a.prediction, confidence: a.confidence, half_pred: a.half_pred,
+        score_pred: a.score_pred, goals_pred: a.goals_pred, rationale: a.rationale,
+        collected_at: now,
+        result_1x2: res.result_1x2 || OMIT,
+        result_htft: OMIT, // 半全场需详情页，静态投注页无，不编造
+        result_score: res.score ? res.score.replace(':', '-') : OMIT,
+        result_goals: res.goals || OMIT,
+      });
+    }
+    if (rows.length) {
+      const inserted = await dbInsert('predictions', rows);
+      totalMatches += inserted.length;
+      totalResults += rows.filter(r => r.result_1x2 !== OMIT).length;
+      log('历史写入', date, inserted.length, '场，其中带真实赛果',
+        rows.filter(r => r.result_1x2 !== OMIT).length, '场');
+      perDay.push({ date, matches: inserted.length,
+        withResults: rows.filter(r => r.result_1x2 !== OMIT).length });
+    } else {
+      perDay.push({ date, matches: 0, note: '全部已存在或无新增' });
+    }
+  }
+  return {
+    mode: 'history', range: `${start}~${end}`,
+    matches: totalMatches, withResults: totalResults, skippedDays: totalSkipped,
+    perDay,
+  };
+}
+
 // ---------- 5 天并行试跑审计留痕 ----------
 // 指纹只覆盖核心数据字段，排除 collected_at / rationale / home_news 等会自然变化的字段，
 // 以便对比「云端写出内容」与「每日终态」是否一致，识别本地任务是否覆盖了云端写入。
@@ -450,6 +583,8 @@ export async function run(mode, config) {
       result = await runPicks(); break;
     case 'audit':
       return runAudit();
+    case 'history':
+      return runHistory(config);
     case 'probe': {
       const t = todayBJ();
       const rows = await dbSelect('predictions', `select=match_no&match_date=eq.${t}`);
