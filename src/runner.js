@@ -1,4 +1,5 @@
 'use strict';
+import { createHash } from 'node:crypto';
 /**
  * 五种任务模式的业务逻辑。
  * 模式：main0800 / main1130 / supplement1300 / picks1700 / supplement2000
@@ -339,18 +340,116 @@ async function runPicks() {
   return { mode: 'picks1700', date: today, picks: inserted.length, verify };
 }
 
+// ---------- 5 天并行试跑审计留痕 ----------
+// 指纹只覆盖核心数据字段，排除 collected_at / rationale / home_news 等会自然变化的字段，
+// 以便对比「云端写出内容」与「每日终态」是否一致，识别本地任务是否覆盖了云端写入。
+const FP_FIELDS = ['match_no', 'league', 'home_team', 'away_team', 'odds',
+  'prediction', 'confidence', 'half_pred', 'score_pred', 'goals_pred'];
+
+function dataFingerprint(rows) {
+  const norm = (rows || []).map(r => FP_FIELDS.map(f => String(r[f] ?? '')).join('\u0001')).sort();
+  return createHash('sha256').update(norm.join('\n')).digest('hex').slice(0, 16);
+}
+
+function qualitySummary(preds, picks) {
+  const total = preds.length;
+  const spOk = preds.filter(r => r.odds && !String(r.odds).includes(OMIT)).length;
+  const predOk = preds.filter(r => r.prediction && !String(r.prediction).includes(OMIT)).length;
+  const newsOk = preds.filter(r => r.home_news && !String(r.home_news).includes(OMIT)).length;
+  const resultOk = preds.filter(r => r.result_1x2 && !String(r.result_1x2).includes(OMIT)).length;
+  const briefOk = picks.filter(r => r.brief && !String(r.brief).includes(OMIT) && r.brief.length <= 50).length;
+  return {
+    matches: total, sp_ok: spOk, pred_ok: predOk,
+    news_ok: newsOk, result_filled: resultOk,
+    picks: picks.length, brief_ok: briefOk,
+  };
+}
+
+async function writeAudit(event) {
+  try {
+    await dbInsert('trial_audit', {
+      ...event,
+      event_time: new Date().toISOString(),
+      bj_time: nowBJ(),
+      github_run_id: process.env.GITHUB_RUN_ID || null,
+    });
+  } catch (e) { log('审计留痕失败（不影响主流程）', e.message); }
+}
+
+/** 每次云端写入成功后调用：记录「云端此刻写出」的核心数据指纹与质量指标 */
+async function auditCloudWrite(mode, result) {
+  const bizDate = result?.date || todayBJ();
+  const preds = await dbSelect('predictions',
+    `select=${FP_FIELDS.join(',')},home_news,result_1x2,collected_at&match_date=eq.${bizDate}&order=match_no`);
+  const picks = await dbSelect('daily_picks',
+    `select=match_no,pick_rank,brief,prediction,score_pred,goals_pred,collected_at&pick_date=eq.${bizDate}&order=pick_rank`);
+  const plist = Array.isArray(preds) ? preds : [];
+  const picksList = Array.isArray(picks) ? picks : [];
+  await writeAudit({
+    event_type: 'cloud_write', source: 'cloud', run_mode: mode, biz_date: bizDate,
+    match_count: plist.length,
+    fingerprint: dataFingerprint(plist),
+    payload: {
+      // collected_at 是关键来源判据：云端写作用的 nowBJ() 与本地任务写入时刻通常不同，
+      // 配合 github_run_id（云端有值/本地为空）可判定终态由哪一侧最后写入。
+      matches: plist.map(r => ({ no: r.match_no, odds: r.odds, pred: r.prediction,
+        conf: r.confidence, score: r.score_pred, goals: r.goals_pred,
+        result: r.result_1x2, newsOk: !String(r.home_news || '').includes(OMIT),
+        collected_at: r.collected_at })),
+      picks: picksList.map(r => ({ no: r.match_no, rank: r.pick_rank, brief: r.brief })),
+    },
+    quality: {
+      ...qualitySummary(plist, picksList),
+      backfilled: result?.backfilled ?? null,
+      updated: result?.updated ?? null,
+      newsOk: result?.newsOk ?? null,
+    },
+    note: `${mode} 云端写入留痕`,
+  });
+}
+
+/** audit 模式：采集当日 21:00 终态快照，与当天各次 cloud_write 指纹对比，识别双写覆盖 */
+async function runAudit() {
+  const bizDate = todayBJ();
+  const preds = await dbSelect('predictions',
+    `select=${FP_FIELDS.join(',')},home_news,result_1x2,collected_at&match_date=eq.${bizDate}&order=match_no`);
+  const picks = await dbSelect('daily_picks',
+    `select=match_no,pick_rank,brief,prediction,score_pred,goals_pred,collected_at&pick_date=eq.${bizDate}&order=pick_rank`);
+  const plist = Array.isArray(preds) ? preds : [];
+  const picksList = Array.isArray(picks) ? picks : [];
+  const fp = dataFingerprint(plist);
+  const quality = qualitySummary(plist, picksList);
+  await writeAudit({
+    event_type: 'daily_snapshot', source: 'snapshot', run_mode: 'audit', biz_date: bizDate,
+    match_count: plist.length, fingerprint: fp,
+    payload: {
+      matches: plist.map(r => ({ no: r.match_no, odds: r.odds, pred: r.prediction,
+        conf: r.confidence, score: r.score_pred, goals: r.goals_pred,
+        result: r.result_1x2, collected_at: r.collected_at })),
+      picks: picksList.map(r => ({ no: r.match_no, rank: r.pick_rank, brief: r.brief,
+        collected_at: r.collected_at })),
+    },
+    quality,
+    note: `每日终态快照（${nowBJ()}）`,
+  });
+  return { mode: 'audit', date: bizDate, fingerprint: fp, ...quality };
+}
+
 // ---------- 入口 ----------
 export async function run(mode, config) {
   init(config);
+  let result;
   switch (mode) {
     case 'main0800':
     case 'main1130':
-      return runMain(mode);
+      result = await runMain(mode); break;
     case 'supplement1300':
     case 'supplement2000':
-      return runSupplement(mode);
+      result = await runSupplement(mode); break;
     case 'picks1700':
-      return runPicks();
+      result = await runPicks(); break;
+    case 'audit':
+      return runAudit();
     case 'probe': {
       const t = todayBJ();
       const rows = await dbSelect('predictions', `select=match_no&match_date=eq.${t}`);
@@ -368,7 +467,7 @@ export async function run(mode, config) {
       const nr = await tavilySearch('热刺 富勒姆 赛前 伤停 首发 最新消息', {
         topic: 'news', timeRange: 'week', maxResults: 2,
       });
-      return {
+      result = {
         mode: 'probe', date: t, count: rows.length, time: nowBJ(),
         sourceProbe,
         news: newsStatus(),
@@ -379,8 +478,15 @@ export async function run(mode, config) {
             : null,
         },
       };
+      break;
     }
     default:
       throw new Error(`未知模式: ${mode}`);
   }
+  // 写模式完成后留痕（probe/audit 不触发）
+  if (['main0800', 'main1130', 'supplement1300', 'supplement2000', 'picks1700'].includes(mode)) {
+    try { await auditCloudWrite(mode, result); }
+    catch (e) { log('审计留痕异常（不影响主流程）', e.message); }
+  }
+  return result;
 }
