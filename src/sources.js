@@ -6,7 +6,56 @@
  */
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
-const SPORTTERY_API = 'https://webapi.sporttery.cn/gateway/jc/football/getMatchCalculatorV1.qry?channel=c&poolCode=had,hhad,crs,ttg,hafu';
+const UA_MOBILE = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1';
+const POOLS = 'had,hhad,crs,ttg,hafu';
+
+// 体彩网接口走腾讯云 WAF，GitHub Actions 的 Azure 出口 IP 可能被拦截（HTTP 567）。
+// 这里准备多套「接口路径 × 请求头」组合，逐个尝试，任一成功即返回，提升无人值守稳定性。
+const SPORTTERY_VARIANTS = [
+  {
+    name: 'jc/移动端全套',
+    url: `https://webapi.sporttery.cn/gateway/jc/football/getMatchCalculatorV1.qry?channel=c&poolCode=${POOLS}`,
+    headers: {
+      'User-Agent': UA_MOBILE,
+      Accept: 'application/json, text/javascript, */*; q=0.01',
+      Referer: 'https://m.sporttery.cn/mjc/jsq/zqspf/',
+      Origin: 'https://m.sporttery.cn',
+      'X-Requested-With': 'XMLHttpRequest',
+    },
+  },
+  {
+    name: 'uniform/移动端全套',
+    url: `https://webapi.sporttery.cn/gateway/uniform/football/getMatchCalculatorV1.qry?channel=c&poolCode=${POOLS}`,
+    headers: {
+      'User-Agent': UA_MOBILE,
+      Accept: 'application/json, text/javascript, */*; q=0.01',
+      Referer: 'https://m.sporttery.cn/mjc/jsq/zqspf/',
+      Origin: 'https://m.sporttery.cn',
+      'X-Requested-With': 'XMLHttpRequest',
+    },
+  },
+  {
+    name: 'jc/sporttery来源',
+    url: `https://webapi.sporttery.cn/gateway/jc/football/getMatchCalculatorV1.qry?channel=c&poolCode=${POOLS}`,
+    headers: {
+      'User-Agent': UA,
+      Accept: 'application/json, text/javascript, */*; q=0.01',
+      Referer: 'https://www.sporttery.cn/',
+      Origin: 'https://www.sporttery.cn',
+      'X-Requested-With': 'XMLHttpRequest',
+    },
+  },
+  {
+    name: 'jc/lottery.gov来源',
+    url: `https://webapi.sporttery.cn/gateway/jc/football/getMatchCalculatorV1.qry?channel=c&poolCode=${POOLS}`,
+    headers: {
+      'User-Agent': UA,
+      Referer: 'https://www.lottery.gov.cn/',
+      Accept: 'application/json, text/javascript, */*; q=0.01',
+      Origin: 'https://www.lottery.gov.cn',
+    },
+  },
+];
 
 /**
  * 抓取体彩网官方竞彩数据，返回 { [businessDate]: [matchObj, ...] }
@@ -14,18 +63,28 @@ const SPORTTERY_API = 'https://webapi.sporttery.cn/gateway/jc/football/getMatchC
  *             had, hhad, crs, ttg, hafu, raw }
  */
 export async function fetchSporttery({ timeoutMs = 30000 } = {}) {
-  const res = await fetch(SPORTTERY_API, {
-    headers: {
-      'User-Agent': UA,
-      Referer: 'https://www.lottery.gov.cn/',
-      Accept: 'application/json, text/javascript, */*; q=0.01',
-      Origin: 'https://www.lottery.gov.cn',
-    },
-    signal: AbortSignal.timeout(timeoutMs),
-  });
-  if (!res.ok) throw new Error(`体彩网接口 HTTP ${res.status}`);
-  const json = await res.json();
-  if (!json.success || !json.value?.matchInfoList) throw new Error('体彩网接口返回异常');
+  let json = null, lastErr = '';
+  for (const v of SPORTTERY_VARIANTS) {
+    try {
+      const res = await fetch(v.url, {
+        headers: v.headers,
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (!res.ok) { lastErr = `${v.name} HTTP ${res.status}`; continue; }
+      const text = await res.text();
+      let parsed;
+      try { parsed = JSON.parse(text); } catch { lastErr = `${v.name} 非JSON响应`; continue; }
+      if (!parsed.success || !parsed.value?.matchInfoList) {
+        lastErr = `${v.name} 返回异常结构`;
+        continue;
+      }
+      json = parsed;
+      break;
+    } catch (e) {
+      lastErr = `${v.name} ${e.message}`;
+    }
+  }
+  if (!json) throw new Error(`体彩网全部组合失败: ${lastErr}`);
 
   const byDate = {};
   for (const group of json.value.matchInfoList) {
