@@ -213,8 +213,9 @@ export function impliedProb({ h, d, a }) {
 }
 
 /**
- * 抓取 500 彩票网 wanchang 赛果页，返回指定日期的比分文本行数组。
- * 页面为 GBK 编码，需 TextDecoder('gbk')。
+ * 抓取 500 彩票网 wanchang 赛果页，返回「联赛,主队,客队,比分,状态」文本行数组。
+ * 页面为 GBK 编码。每行 <tr gy="联赛,主队,客队"> 带队名，比分为 <td class="red">x - y</td>，
+ * 状态「完/改期/延期」在主队前。这样 LLM 能精确定位某场比赛，不再只拿到裸比分。
  */
 export async function fetch500Results(date, { timeoutMs = 30000 } = {}) {
   const url = `https://live.500.com/wanchang.php?date=${date}`;
@@ -227,14 +228,27 @@ export async function fetch500Results(date, { timeoutMs = 30000 } = {}) {
   let html;
   try { html = new TextDecoder('gbk').decode(buf); }
   catch { html = new TextDecoder('utf-8').decode(buf); }
-  // 抽取包含比分的表格行（简化：返回纯文本行，交给 LLM 解析）
-  const lines = html
-    .replace(/<script[\s\S]*?<\/script>/gi, '')
-    .replace(/<style[\s\S]*?<\/style>/gi, '')
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/&nbsp;/g, ' ')
-    .split(/\r?\n/)
-    .map(s => s.replace(/\s+/g, ' ').trim())
-    .filter(s => s && /\d\s*[-:]\s*\d/.test(s));
+
+  const rowRe = /<tr\b([^>]*\bgy="[^"]*"[^>]*)>([\s\S]*?)<\/tr>/gi;
+  const strip = (s) => s.replace(/<[^>]+>/g, '').replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ').trim();
+  const lines = [];
+  let m;
+  while ((m = rowRe.exec(html)) !== null) {
+    const attrs = m[1] || '';
+    const body = m[2] || '';
+    const gy = (attrs.match(/\bgy="([^"]*)"/) || [])[1] || '';
+    const parts = gy.split(',');
+    if (parts.length < 3) continue;
+    const [league, home, away] = parts.map(s => s.trim());
+    // 比分：优先 class="red" 的 td（如 1 - 1），并排除让球盘口里的数字
+    const scoreCell = (body.match(/<td[^>]*class="red"[^>]*>\s*([\d\s-:]+?)\s*<\/td>/) || [])[1] || '';
+    const score = strip(scoreCell);
+    if (!/\d\s*[-:]\s*\d/.test(score)) continue;
+    // 状态：完 / 改期 / 延期 / 未
+    const status = /<span class="red">完<\/span>/.test(body) ? '完'
+      : /改期/.test(body) ? '改期'
+      : /延期/.test(body) ? '延期' : '未';
+    lines.push(`${league},${home},${away},${score},${status}`);
+  }
   return lines.slice(0, 400);
 }
