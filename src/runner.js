@@ -345,13 +345,17 @@ export async function run(mode, config) {
     case 'probe': {
       const t = todayBJ();
       const rows = await dbSelect('predictions', `select=match_no&match_date=eq.${t}`);
-      // 数据源自检：体彩网 + 500 备源，确认当前出口 IP 的可用性
+      // 数据源自检：体彩网 + 500 赛程备源 + 500 赛果，确认当前出口 IP 的可用性
       let sourceProbe = {};
       try {
         const byDate = await fetchSporttery({ timeoutMs: 20000 });
         const n = (byDate[t] || []).length;
-        sourceProbe.sporttery = { ok: n > 0, matches: n };
-      } catch (e) { sourceProbe.sporttery = { ok: false, error: String(e.message).slice(0, 120) }; }
+        sourceProbe.schedule = { ok: n > 0, matches: n };
+      } catch (e) { sourceProbe.schedule = { ok: false, error: String(e.message).slice(0, 120) }; }
+      try {
+        const lines = await fetch500Results(t, { timeoutMs: 20000 });
+        sourceProbe.results500 = { ok: lines.length > 0, lines: lines.length };
+      } catch (e) { sourceProbe.results500 = { ok: false, error: String(e.message).slice(0, 120) }; }
       const nr = await tavilySearch('热刺 富勒姆 赛前 伤停 首发 最新消息', {
         topic: 'news', timeRange: 'week', maxResults: 2,
       });
