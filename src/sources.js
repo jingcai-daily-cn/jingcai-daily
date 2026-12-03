@@ -139,8 +139,10 @@ export async function fetchSporttery({ timeoutMs = 30000 } = {}) {
  *   nspf=不让球胜平负（data-value 3/1/0 → 胜/平/负），spf=让球胜平负。
  * 其余玩法（比分/进球/半全场）静态页未取到，写空对象由上层标「未获取到」，不编造。
  */
-export async function fetch500Schedule({ timeoutMs = 30000 } = {}) {
-  const url = 'https://trade.500.com/jczq/';
+export async function fetch500Schedule({ date = '', timeoutMs = 30000 } = {}) {
+  // date 为 YYYY-MM-DD 时查历史投注页；留空查当天。
+  // 实测该接口可回溯约两周（当前 2026-12-03 时可查到 11-20），更早会回落到当天数据。
+  const url = date ? `https://trade.500.com/jczq/?date=${date}` : 'https://trade.500.com/jczq/';
   const res = await fetch(url, {
     headers: {
       'User-Agent': UA,
@@ -155,7 +157,8 @@ export async function fetch500Schedule({ timeoutMs = 30000 } = {}) {
   try { html = new TextDecoder('gbk').decode(buf); }
   catch { html = new TextDecoder('utf-8').decode(buf); }
 
-  const rowRe = /<tr\b([^>]*\bclass="bet-tb-tr"[^>]*)>([\s\S]*?)<\/tr>/gi;
+  // class 可能带修饰（如 "bet-tb-tr bet-tb-end"），用包含匹配而非精确等于
+  const rowRe = /<tr\b([^>]*\bclass="[^"]*bet-tb-tr[^"]*"[^>]*)>([\s\S]*?)<\/tr>/gi;
   const byDate = {};
   let m;
   while ((m = rowRe.exec(html)) !== null) {
@@ -190,6 +193,27 @@ export async function fetch500Schedule({ timeoutMs = 30000 } = {}) {
         ? `让球(${rq}) ${hhadSp.h}/${hhadSp.d}/${hhadSp.a}` : '',
     ].filter(Boolean).join('，') || '未获取到';
 
+    // 历史赛果（投注页自带）：data-isend=1 表示已结束；<a class="score">2:0</a> 为真实比分；
+    // <p class="betbtn betbtn-ok" data-type="nspf|spf" data-value="3|1|0"> 标出中奖项，
+    // 3/1/0 → 胜/平/负。由比分可直接算进球数；半全场需另取详情页，此处不编造。
+    const isEnd = attr('isend') === '1';
+    const scoreM = body.match(/class="score"[^>]*>\s*([^<]+?)\s*<\/a>/);
+    const finalScore = scoreM ? scoreM[1].trim() : '';
+    const okBtns = [...body.matchAll(/<p\b([^>]*\bbetbtn-ok\b[^>]*)>/g)];
+    const okOf = (type) => {
+      const p = okBtns.find(b => new RegExp(`data-type="${type}"`).test(b[1]));
+      const v = p ? (p[1].match(/data-value="([301])"/) || [])[1] : '';
+      return { '3': '胜', '1': '平', '0': '负' }[v] || '';
+    };
+    const result = {
+      ended: isEnd,
+      score: finalScore,               // 如 "2:0"，主队在前
+      result_1x2: okOf('nspf'),        // 不让球胜平负结果
+      result_hhad: okOf('spf'),        // 让球胜平负结果
+      goals: finalScore ? String(
+        finalScore.split(':').reduce((a, b) => a + (parseInt(b, 10) || 0), 0)) : '',
+    };
+
     if (!byDate[businessDate]) byDate[businessDate] = [];
     byDate[businessDate].push({
       match_no: no, league,
@@ -198,6 +222,7 @@ export async function fetch500Schedule({ timeoutMs = 30000 } = {}) {
       odds: oddsText,
       singles: [],
       had, hhad: { ...hhadSp, goalLine: rq }, crs: {}, ttg: {}, hafu: {},
+      result,
     });
   }
   return byDate;
