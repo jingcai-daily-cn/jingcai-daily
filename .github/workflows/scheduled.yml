@@ -29,6 +29,15 @@ on:
           - picks1700
           - supplement2000
           - audit
+          - history
+      history_start:
+        description: '历史倒查起始日期（仅 history 模式，YYYY-MM-DD）'
+        required: false
+        default: ''
+      history_end:
+        description: '历史倒查结束日期（仅 history 模式，YYYY-MM-DD）'
+        required: false
+        default: ''
 
 jobs:
   run:
@@ -69,4 +78,6 @@ jobs:
           TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
           TAVILY_MAX_PER_RUN: '8'
           MODE: ${{ steps.dispatch.outputs.mode }}
+          HISTORY_START: ${{ github.event.inputs.history_start }}
+          HISTORY_END: ${{ github.event.inputs.history_end }}
         run: node src/index.js "$MODE"
