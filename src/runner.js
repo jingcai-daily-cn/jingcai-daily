@@ -45,8 +45,17 @@ async function backfillResults() {
     const group = rows.filter(r => r.match_date === d);
     if (!group.length) continue;
     let lines = [];
-    try { lines = await fetch500Results(d); }
-    catch (e) { log('抓取 500 赛果失败', d, e.message); }
+    // 偶发 fetch failed 时重试 2 次（Azure 出口网络抖动），避免整轮回填作废
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        lines = await fetch500Results(d);
+        if (lines.length) break;
+      } catch (e) {
+        log('抓取 500 赛果失败', d, `第${attempt}次`, e.message);
+        if (attempt < 3) await new Promise(res => setTimeout(res, 2000 * attempt));
+      }
+    }
+    if (!lines.length) log('500 赛果最终不可用', d, '本日回填跳过，不编造');
     const context = lines.slice(0, 200).join('\n');
     for (const r of group) {
       const prompt = `以下是 ${d} 500彩票网赛果页的文本片段（可能含多场）：\n${context}\n\n` +
