@@ -20,6 +20,8 @@ async function main() {
     tavilyMaxPerRun: process.env.TAVILY_MAX_PER_RUN,
     tavilyMaxResults: process.env.TAVILY_MAX_RESULTS,
     tavilyContentChars: process.env.TAVILY_CONTENT_CHARS,
+    historyStart: process.env.HISTORY_START,
+    historyEnd: process.env.HISTORY_END,
   };
   const started = Date.now();
   console.log(`===== 启动 mode=${mode} ${new Date().toISOString()} =====`);
