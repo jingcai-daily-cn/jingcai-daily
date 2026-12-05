@@ -15,7 +15,7 @@ import {
   initCloud, dbSelect, dbInsert, dbUpdate, dbDelete,
   llmComplete, nowBJ, todayBJ, dayOffsetBJ,
 } from './cloud.js';
-import { fetchSporttery, fetch500Results, fetch500Schedule, impliedProb } from './sources.js';
+import { fetchSporttery, fetch500Results, fetch500Schedule, fetch500HTFT, impliedProb } from './sources.js';
 import { initNews, tavilySearch, buildMatchQuery, newsStatus, stampText, extractCached } from './news.js';
 
 const OMIT = '未获取到';
@@ -34,14 +34,15 @@ function init(config) {
  * 原因：live.500.com/wanchang.php?date= 的 date 参数已失效（任意日期返回同一份赛果），
  * 导致旧回查匹配不到比赛、连续多日回填 0 场。trade.500.com/jczq/?date= 的
  * data-isend / class="score" / betbtn-ok 是真实赛果，历史倒查已验证可用。
- * 只回填已结束且能取到胜平负的场次；半全场静态页无数据，写「未获取到」，绝不编造。
+ * 半全场另走 500 比赛详情页 live.500.com/detail.php?fid= 的真实半场比分推导，
+ * 取不到写「未获取到」，绝不编造。
  */
 export async function backfillResults() {
   const dates = [dayOffsetBJ(-2), dayOffsetBJ(-1), dayOffsetBJ(0)];
   log('回查日期', dates.join(', '));
   const rows = await dbSelect(
     'predictions',
-    `select=match_no,match_date,home_team,away_team&match_date=in.(${dates.join(',')})&or=(result_1x2.is.null,result_1x2.eq.${encodeURIComponent(OMIT)})`,
+    `select=match_no,match_date,home_team,away_team,result_1x2,result_htft&match_date=in.(${dates.join(',')})&or=(result_1x2.is.null,result_1x2.eq.${encodeURIComponent(OMIT)},result_htft.is.null,result_htft.eq.${encodeURIComponent(OMIT)})`,
   );
   if (!Array.isArray(rows) || rows.length === 0) {
     log('无待回填行，跳过');
@@ -75,9 +76,18 @@ export async function backfillResults() {
       const m = byNo.get(r.match_no) || ended.find(x =>
         x.home_team === r.home_team && x.away_team === r.away_team);
       if (!m) { log('未匹配到赛果', d, r.match_no, r.home_team, r.away_team); continue; }
+      // 半全场：详情页真实半场比分推导；只覆盖仍缺的场次，取不到写「未获取到」
+      let htftValue = r.result_htft && r.result_htft !== OMIT ? r.result_htft : OMIT;
+      if (htftValue === OMIT && m.fid) {
+        const h = await fetch500HTFT({ fid: m.fid });
+        if (h && h.htft) {
+          htftValue = h.htft;
+          log('半全场回填', d, r.match_no, `半场${h.half} 全场${h.full}`, h.htft);
+        }
+      }
       const patch = {
         result_1x2: m.result.result_1x2,
-        result_htft: OMIT,
+        result_htft: htftValue,
         result_score: m.result.score ? m.result.score.replace(':', '-') : OMIT,
         result_goals: m.result.goals || OMIT,
         collected_at: nowBJ(),
@@ -86,7 +96,7 @@ export async function backfillResults() {
         await dbUpdate('predictions', patch,
           `match_date=eq.${d}&match_no=eq.${encodeURIComponent(r.match_no)}`);
         filled++;
-        log('回填成功', d, r.match_no, patch.result_1x2, patch.result_score);
+        log('回填成功', d, r.match_no, patch.result_1x2, patch.result_score, '半全场', htftValue);
       } catch (e) { log('回填写入失败', r.match_no, e.message); }
     }
   }
