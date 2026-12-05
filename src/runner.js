@@ -29,7 +29,14 @@ function init(config) {
 }
 
 // ---------- 通用：赛果回填 ----------
-async function backfillResults() {
+/**
+ * 从 500 投注页按日期取「真实赛果」直接回填，不再走 wanchang 页 + LLM 猜测。
+ * 原因：live.500.com/wanchang.php?date= 的 date 参数已失效（任意日期返回同一份赛果），
+ * 导致旧回查匹配不到比赛、连续多日回填 0 场。trade.500.com/jczq/?date= 的
+ * data-isend / class="score" / betbtn-ok 是真实赛果，历史倒查已验证可用。
+ * 只回填已结束且能取到胜平负的场次；半全场静态页无数据，写「未获取到」，绝不编造。
+ */
+export async function backfillResults() {
   const dates = [dayOffsetBJ(-2), dayOffsetBJ(-1), dayOffsetBJ(0)];
   log('回查日期', dates.join(', '));
   const rows = await dbSelect(
@@ -38,55 +45,53 @@ async function backfillResults() {
   );
   if (!Array.isArray(rows) || rows.length === 0) {
     log('无待回填行，跳过');
-    return { filled: 0 };
+    return { filled: 0, checked: 0 };
   }
   log('待回填', rows.length, '场');
   let filled = 0;
   for (const d of dates) {
     const group = rows.filter(r => r.match_date === d);
     if (!group.length) continue;
-    let lines = [];
-    // 偶发 fetch failed 时重试 2 次（Azure 出口网络抖动），避免整轮回填作废
+    let source = null;
+    // Azure 出口偶发 fetch failed / 500 网关抖动，重试 2 次避免整轮回填作废
     for (let attempt = 1; attempt <= 3; attempt++) {
       try {
-        lines = await fetch500Results(d);
-        if (lines.length) break;
+        const byDate = await fetch500Schedule({ date: d });
+        // 当天查询会同时返回未来日期分组，必须只取目标业务日
+        if (byDate && Array.isArray(byDate[d]) && byDate[d].length) {
+          source = byDate[d];
+          break;
+        }
       } catch (e) {
-        log('抓取 500 赛果失败', d, `第${attempt}次`, e.message);
+        log('抓取 500 投注页赛果失败', d, `第${attempt}次`, e.message);
         if (attempt < 3) await new Promise(res => setTimeout(res, 2000 * attempt));
       }
     }
-    if (!lines.length) log('500 赛果最终不可用', d, '本日回填跳过，不编造');
-    const context = lines.slice(0, 200).join('\n');
+    if (!source) { log('500 赛果最终不可用', d, '本日回填跳过，不编造'); continue; }
+    const ended = source.filter(m => m.result && m.result.ended && m.result.result_1x2);
+    log('500 赛果', d, '共', source.length, '场，已结束', ended.length, '场');
+    const byNo = new Map(ended.map(m => [m.match_no, m]));
     for (const r of group) {
-      const prompt = `以下是 ${d} 500彩票网赛果页的文本片段（可能含多场）：\n${context}\n\n` +
-        `请找出「${r.home_team} vs ${r.away_team}」这场比赛的结果。仅输出一行 JSON：` +
-        `{"result_1x2":"胜|平|负","result_htft":"两字组合如胜胜/平胜/平负","result_score":"2-1","result_goals":"3"}。` +
-        `主队视角，加时点球按90分钟计。取不到某字段则该字段写「${OMIT}」。不要输出其他文字。`;
+      const m = byNo.get(r.match_no) || ended.find(x =>
+        x.home_team === r.home_team && x.away_team === r.away_team);
+      if (!m) { log('未匹配到赛果', d, r.match_no, r.home_team, r.away_team); continue; }
+      const patch = {
+        result_1x2: m.result.result_1x2,
+        result_htft: OMIT,
+        result_score: m.result.score ? m.result.score.replace(':', '-') : OMIT,
+        result_goals: m.result.goals || OMIT,
+        collected_at: nowBJ(),
+      };
       try {
-        const out = await llmComplete(
-          '你是足球赛果解析助手。只根据给定文本抽取结果，绝不编造。输出严格 JSON。',
-          prompt, { temperature: 0.1, maxTextChars: 1000 },
-        );
-        const m = out.match(/\{[\s\S]*\}/);
-        if (!m) { log('赛果解析无 JSON', r.match_no); continue; }
-        const res = JSON.parse(m[0]);
-        const valid = ['胜', '平', '负', OMIT];
-        const patch = {
-          result_1x2: valid.includes(res.result_1x2) ? res.result_1x2 : OMIT,
-          result_htft: res.result_htft || OMIT,
-          result_score: res.result_score || OMIT,
-          result_goals: res.result_goals || OMIT,
-          collected_at: nowBJ(),
-        };
         await dbUpdate('predictions', patch,
           `match_date=eq.${d}&match_no=eq.${encodeURIComponent(r.match_no)}`);
-        if (patch.result_1x2 !== OMIT) filled++;
-      } catch (e) { log('回填失败', r.match_no, e.message); }
+        filled++;
+        log('回填成功', d, r.match_no, patch.result_1x2, patch.result_score);
+      } catch (e) { log('回填写入失败', r.match_no, e.message); }
     }
   }
   log('回填完成', filled, '场');
-  return { filled };
+  return { filled, checked: rows.length };
 }
 
 // ---------- 通用：LLM 分析单场（基于 Tavily 真实新闻） ----------
