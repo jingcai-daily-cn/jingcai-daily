@@ -220,12 +220,50 @@ export async function fetch500Schedule({ date = '', timeoutMs = 30000 } = {}) {
       home_team: home, away_team: away,
       kickoff: attr('matchtime'),
       odds: oddsText,
+      fid: attr('fixtureid'),   // 500 比赛详情ID，用于抓半场比分推半全场
       singles: [],
       had, hhad: { ...hhadSp, goalLine: rq }, crs: {}, ttg: {}, hafu: {},
       result,
     });
   }
   return byDate;
+}
+
+/**
+ * 抓 500 比赛详情页的真实半场比分，推导半全场结果（如 平平、平胜）。
+ * 数据源：https://live.500.com/detail.php?fid=<fixtureid>（GBK）。
+ * 页面的「半场：x-x」与全场 <span class="score">x - x</span> 均为真实赛果。
+ * 取不到返回 null，由上层写「未获取到」，不编造。
+ */
+export async function fetch500HTFT({ fid, timeoutMs = 20000 } = {}) {
+  if (!fid) return null;
+  const url = `https://live.500.com/detail.php?fid=${encodeURIComponent(fid)}`;
+  try {
+    const res = await fetch(url, {
+      headers: {
+        'User-Agent': UA,
+        Referer: 'https://trade.500.com/',
+      },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) return null;
+    const buf = await res.arrayBuffer();
+    let html;
+    try { html = new TextDecoder('gbk').decode(buf); }
+    catch { html = new TextDecoder('utf-8').decode(buf); }
+    const hm = html.match(/半场[：:]\s*(\d+)\s*[-:]\s*(\d+)/);
+    const fm = html.match(/<span class="score"[^>]*>\s*(\d+)\s*-\s*(\d+)/);
+    if (!hm || !fm) return null;
+    const side = (a, b) => (Number(a) > Number(b) ? '胜' : Number(a) < Number(b) ? '负' : '平');
+    return {
+      half: `${hm[1]}-${hm[2]}`,
+      full: `${fm[1]}-${fm[2]}`,
+      htft: side(hm[1], hm[2]) + side(fm[1], fm[2]),
+    };
+  } catch (e) {
+    console.log(`[sources] 半全场抓取失败 fid=${fid}: ${e.message}`);
+    return null;
+  }
 }
 
 /** 隐含概率：从 SP 三元组推导 { h, d, a } 归一化概率 */
